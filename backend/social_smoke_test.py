@@ -36,9 +36,10 @@ try:
     comment=call(f'/api/posts/{public}/comments',201,'POST',{'content':'សួស្តី'},b)[0]['id']
     assert call(f'/api/posts/{public}/comments',200,token=a)[0]['items'][0]['id']==comment
     call(f'/api/posts/{public}/reaction',422,'PUT',{'emoji':'not emoji'},b)
-    assert call(f'/api/posts/{public}/reaction',200,'PUT',{'emoji':'❤️'},b)[0]['reaction_count']==1
+    r=call(f'/api/posts/{public}/reaction',200,'PUT',{'emoji':'❤️'},b)[0]; assert r['reaction_count']==1 and r['reaction_icons']==['❤️']
+    assert next(p for p in call('/api/posts',200,token=a)[0]['items'] if p['id']==public)['reaction_icons']==['❤️']
     assert call(f'/api/posts/{public}/reaction',200,'PUT',{'emoji':'👍'},b)[0]['reaction_count']==1
-    assert call(f'/api/posts/{public}/reaction',200,'PUT',{'emoji':''},b)[0]['reaction_count']==0
+    r=call(f'/api/posts/{public}/reaction',200,'PUT',{'emoji':''},b)[0]; assert r['reaction_count']==0 and r['reaction_icons']==[]
     call(f'/api/posts/{public}/comments/{comment}',204,'DELETE',token=b)
     call(f'/api/posts/{public}',204,'DELETE',token=a)
     # Cookie login, no token in response, and CSRF rejection.

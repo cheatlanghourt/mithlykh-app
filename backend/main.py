@@ -1,3 +1,5 @@
+import asyncio
+import time
 import hashlib
 import json
 import os
@@ -11,6 +13,8 @@ import redis
 from argon2 import PasswordHasher
 from argon2.exceptions import VerifyMismatchError, VerificationError
 from fastapi import Depends, FastAPI, HTTPException, Request, Response, Query, UploadFile, File, Form
+from fastapi import WebSocket, WebSocketDisconnect
+from starlette.concurrency import run_in_threadpool
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -38,7 +42,7 @@ async def lifespan(app):
     yield
 
 
-app = FastAPI(title='Mithly DEV API', version='0.5.0', lifespan=lifespan)
+app = FastAPI(title='Mithly DEV API', version='0.6.0', lifespan=lifespan)
 
 
 @app.middleware('http')
@@ -121,7 +125,7 @@ def health():
         cache.ping()
     except (psycopg.Error, redis.RedisError):
         raise HTTPException(503, 'Dependency unavailable')
-    return {'status': 'ok', 'database': 'ok', 'redis': 'ok', 'version': '0.5.0'}
+    return {'status': 'ok', 'database': 'ok', 'redis': 'ok', 'version': '0.6.0'}
 
 
 @app.post('/api/auth/register', status_code=201)
@@ -240,6 +244,7 @@ def list_posts(before: int | None = Query(None, gt=0), limit: int = Query(20, ge
         rows = conn.execute('''SELECT p.id,p.user_id,p.content,p.visibility,p.created_at,p.updated_at,
             u.username,u.display_name, (p.user_id=%s) AS mine,
             (SELECT count(*) FROM reactions r WHERE r.post_id=p.id) AS reaction_count,
+            ARRAY(SELECT r.emoji FROM reactions r WHERE r.post_id=p.id GROUP BY r.emoji ORDER BY count(*) DESC,r.emoji LIMIT 3) AS reaction_icons,
             (SELECT emoji FROM reactions r WHERE r.post_id=p.id AND r.user_id=%s) AS my_reaction,
             (SELECT count(*) FROM comments c WHERE c.post_id=p.id) AS comment_count,
             m.media_type, m.byte_size
@@ -317,7 +322,8 @@ def react(post_id:int,data:ReactionInput,session=Depends(current_session)):
         else:
             conn.execute('DELETE FROM reactions WHERE post_id=%s AND user_id=%s',(post_id,uid))
         count=conn.execute('SELECT count(*) AS n FROM reactions WHERE post_id=%s',(post_id,)).fetchone()['n']
-    return {'my_reaction':data.emoji,'reaction_count':count}
+        icons=conn.execute('SELECT emoji FROM reactions WHERE post_id=%s GROUP BY emoji ORDER BY count(*) DESC,emoji LIMIT 3',(post_id,)).fetchall()
+    return {'my_reaction':data.emoji,'reaction_count':count,'reaction_icons':[r['emoji'] for r in icons]}
 
 
 @app.post('/api/media/posts', status_code=201)
@@ -467,3 +473,101 @@ def friend_action(target:int,data:FriendAction,session=Depends(current_session))
             result='none'
         if not row: raise HTTPException(409,'Action not allowed for current relationship')
     return {'friendship':result}
+
+# v0.6.0: accepted friends only; unfriend immediately blocks future reads/sends.
+class MessageInput(BaseModel):
+    content: Annotated[str, Field(min_length=1, max_length=2000)]
+
+
+def chat_pair(conn, uid, peer):
+    if uid == peer or not 0 < peer <= 9223372036854775807:
+        raise HTTPException(404, 'Conversation unavailable')
+    pair = tuple(sorted((uid, peer)))
+    # Serialize sends within a pair, so committed IDs cannot appear out of order.
+    if not conn.execute("SELECT 1 FROM friendships WHERE low_id=%s AND high_id=%s AND status='accepted' FOR UPDATE", pair).fetchone():
+        raise HTTPException(404, 'Conversation unavailable')
+    return pair
+
+
+CHAT_PAIR_SQL = 'LEAST(sender_id,recipient_id)=%s AND GREATEST(sender_id,recipient_id)=%s'
+CHAT_FIELDS = 'id,sender_id,recipient_id,content,created_at'
+
+
+@app.get('/api/chat/{peer}/messages')
+def chat_history(peer: int, before: int | None=Query(None,gt=0,le=9223372036854775807),
+                 after: int | None=Query(None,gt=0,le=9223372036854775807),
+                 limit: int=Query(30,ge=1,le=50), session=Depends(current_session)):
+    uid=session[0]['id']; people_limit(uid)
+    if before is not None and after is not None:
+        raise HTTPException(422, 'Choose one cursor')
+    with db() as conn:
+        pair=chat_pair(conn,uid,peer)
+        if after is not None:
+            rows=conn.execute(f'SELECT {CHAT_FIELDS} FROM direct_messages WHERE {CHAT_PAIR_SQL} AND id>%s ORDER BY id ASC LIMIT %s',(*pair,after,limit+1)).fetchall()
+            return {'items':rows[:limit],'has_more':len(rows)>limit}
+        rows=conn.execute(f'SELECT {CHAT_FIELDS} FROM direct_messages WHERE {CHAT_PAIR_SQL} AND id<%s ORDER BY id DESC LIMIT %s',(*pair,before or 9223372036854775807,limit+1)).fetchall()
+        return {'items':list(reversed(rows[:limit])),'has_more':len(rows)>limit}
+
+
+@app.post('/api/chat/{peer}/messages',status_code=201)
+def chat_send(peer:int,data:MessageInput,session=Depends(current_session)):
+    uid=session[0]['id']; limit_write(uid); content=clean_text(data.content)
+    with db() as conn:
+        chat_pair(conn,uid,peer)
+        return conn.execute(f'INSERT INTO direct_messages(sender_id,recipient_id,content) VALUES (%s,%s,%s) RETURNING {CHAT_FIELDS}',(uid,peer,content)).fetchone()
+
+
+# Bounded DEV WebSocket connections. The database is authoritative, Redis TTL keys
+# represent active conversation presence only, not site-wide online status.
+chat_slots=asyncio.Semaphore(24)
+
+
+def chat_snapshot(token_hash, peer, typing=False):
+    with db() as conn:
+        session=conn.execute('SELECT user_id FROM sessions WHERE token_hash=%s AND expires_at>now()', (token_hash,)).fetchone()
+        if not session: raise HTTPException(401,'Session expired')
+        uid=session['user_id']; pair=chat_pair(conn,uid,peer)
+        latest=conn.execute(f'SELECT max(id) AS latest FROM direct_messages WHERE {CHAT_PAIR_SQL}',pair).fetchone()['latest'] or 0
+    key=f'chat:{uid}:{peer}'; other=f'chat:{peer}:{uid}'
+    with cache.pipeline() as pipe:
+        pipe.set(key+':active',1,ex=12)
+        if typing: pipe.set(key+':typing',1,ex=5)
+        pipe.exists(other+':active'); pipe.exists(other+':typing')
+        results=pipe.execute()
+    return {'latest':latest,'active':bool(results[-2]),'typing':bool(results[-1])}
+
+
+@app.websocket('/api/chat/{peer}/ws')
+async def chat_ws(ws:WebSocket,peer:int):
+    host=ws.headers.get('host',''); origin=ws.headers.get('origin','')
+    origins={'https://'+host}
+    if host.split(':')[0] in ('localhost','127.0.0.1'): origins.add('http://'+host)
+    token=ws.cookies.get(COOKIE)
+    if origin not in origins or not token or len(token)>128 or chat_slots.locked():
+        await ws.close(code=1008); return
+    await chat_slots.acquire()
+    accepted=False
+    try:
+        token_hash=digest(token)
+        snapshot=await run_in_threadpool(chat_snapshot,token_hash,peer)
+        await ws.accept(); accepted=True
+        await ws.send_json(snapshot)
+        while True:
+            # Cap work per socket even when a client sends typing events rapidly.
+            start=time.monotonic(); typing=False
+            try:
+                value=await asyncio.wait_for(ws.receive_text(),timeout=2.0)
+                if value not in ('typing','ping'):
+                    await ws.close(code=1008); return
+                typing=value=='typing'
+            except asyncio.TimeoutError: pass
+            await asyncio.sleep(max(0,2.0-(time.monotonic()-start)))
+            snapshot=await run_in_threadpool(chat_snapshot,token_hash,peer,typing)
+            await ws.send_json(snapshot)
+    except WebSocketDisconnect: pass
+    except HTTPException:
+        await ws.close(code=1008)
+    except (redis.RedisError,psycopg.Error):
+        await ws.close(code=1013 if accepted else 1008)
+    finally:
+        chat_slots.release()

@@ -67,3 +67,15 @@ CREATE TABLE IF NOT EXISTS friendships (
  CHECK(requester_id IN (low_id,high_id))
 );
 CREATE INDEX IF NOT EXISTS friendships_high_idx ON friendships(high_id,low_id);
+
+-- v0.6.0: direct messages, durable history, friends-only access enforced by API.
+CREATE TABLE IF NOT EXISTS direct_messages (
+ id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+ sender_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+ recipient_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+ content VARCHAR(2000) NOT NULL CHECK (length(btrim(content)) > 0),
+ created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+ CHECK(sender_id <> recipient_id)
+);
+CREATE INDEX IF NOT EXISTS direct_messages_pair_idx ON direct_messages
+ ((LEAST(sender_id,recipient_id)),(GREATEST(sender_id,recipient_id)),id DESC);
