@@ -10,13 +10,14 @@ import psycopg
 import redis
 from argon2 import PasswordHasher
 from argon2.exceptions import VerifyMismatchError, VerificationError
-from fastapi import Depends, FastAPI, HTTPException, Request, Response, Query
+from fastapi import Depends, FastAPI, HTTPException, Request, Response, Query, UploadFile, File, Form
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from psycopg.errors import UniqueViolation
 from psycopg.rows import dict_row
 from pydantic import BaseModel, Field
+from media_utils import LIMITS, EXTENSIONS, MiB, validate_media, byte_range
 
 ph = PasswordHasher(time_cost=3, memory_cost=65536, parallelism=2)
 dummy_hash = ph.hash(secrets.token_urlsafe(32))
@@ -37,11 +38,17 @@ async def lifespan(app):
     yield
 
 
-app = FastAPI(title='Mithly DEV API', version='0.4.2', lifespan=lifespan)
+app = FastAPI(title='Mithly DEV API', version='0.5.0', lifespan=lifespan)
 
 
 @app.middleware('http')
 async def no_cache(request: Request, call_next):
+    if request.method == "POST" and request.url.path == "/api/media/posts":
+        length = request.headers.get("content-length", "")
+        if not length.isdigit() or len(length)>10:
+            return JSONResponse(status_code=411, content={"detail":"Content-Length required"})
+        if int(length)>21*MiB:
+            return JSONResponse(status_code=413, content={"detail":"Upload too large"})
     response = await call_next(request)
     response.headers['Cache-Control'] = 'no-store'
     return response
@@ -114,7 +121,7 @@ def health():
         cache.ping()
     except (psycopg.Error, redis.RedisError):
         raise HTTPException(503, 'Dependency unavailable')
-    return {'status': 'ok', 'database': 'ok', 'redis': 'ok', 'version': '0.4.2'}
+    return {'status': 'ok', 'database': 'ok', 'redis': 'ok', 'version': '0.5.0'}
 
 
 @app.post('/api/auth/register', status_code=201)
@@ -234,8 +241,9 @@ def list_posts(before: int | None = Query(None, gt=0), limit: int = Query(20, ge
             u.username,u.display_name, (p.user_id=%s) AS mine,
             (SELECT count(*) FROM reactions r WHERE r.post_id=p.id) AS reaction_count,
             (SELECT emoji FROM reactions r WHERE r.post_id=p.id AND r.user_id=%s) AS my_reaction,
-            (SELECT count(*) FROM comments c WHERE c.post_id=p.id) AS comment_count
-            FROM posts p JOIN users u ON u.id=p.user_id
+            (SELECT count(*) FROM comments c WHERE c.post_id=p.id) AS comment_count,
+            m.media_type, m.byte_size
+            FROM posts p JOIN users u ON u.id=p.user_id LEFT JOIN post_media m ON m.post_id=p.id
             WHERE (p.visibility='public' OR p.user_id=%s) AND (NOT %s OR p.user_id=%s)
             AND p.id < %s ORDER BY p.id DESC LIMIT %s''',
             (uid,uid,uid,mine,uid,before or 9223372036854775807,limit+1)).fetchall()
@@ -310,3 +318,152 @@ def react(post_id:int,data:ReactionInput,session=Depends(current_session)):
             conn.execute('DELETE FROM reactions WHERE post_id=%s AND user_id=%s',(post_id,uid))
         count=conn.execute('SELECT count(*) AS n FROM reactions WHERE post_id=%s',(post_id,)).fetchone()['n']
     return {'my_reaction':data.emoji,'reaction_count':count}
+
+
+@app.post('/api/media/posts', status_code=201)
+def create_media_post(file: Annotated[UploadFile, File()], content: Annotated[str, Form(min_length=1,max_length=3000)],
+                      visibility: Annotated[Literal['public','private'], Form()] = 'public', session=Depends(current_session)):
+    uid=session[0]['id']; limit_write(uid)
+    content=clean_text(content)
+    kind=(file.content_type or '').split(';',1)[0].lower()
+    if kind not in LIMITS: raise HTTPException(415,'Unsupported media type')
+    data=file.file.read(LIMITS[kind]+1)
+    try:
+        validate_media(kind,data)
+    except OverflowError as exc:
+        raise HTTPException(413,str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(422,str(exc)) from exc
+    with db() as conn:
+        # Serialize quota checks and inserts; deletion can only free space.
+        conn.execute('SELECT pg_advisory_xact_lock(430042)')
+        usage=conn.execute('''SELECT coalesce(sum(m.byte_size),0) AS total, coalesce(sum(m.byte_size) FILTER (WHERE p.user_id=%s),0) AS owned FROM post_media m JOIN posts p ON p.id=m.post_id''',(uid,)).fetchone()
+        if usage['owned']+len(data)>64*MiB or usage['total']+len(data)>512*MiB:
+            raise HTTPException(413,'Media storage quota reached')
+        row=conn.execute('INSERT INTO posts(user_id,content,visibility) VALUES (%s,%s,%s) RETURNING id,content,visibility,created_at',(uid,content,visibility)).fetchone()
+        conn.execute('INSERT INTO post_media(post_id,media_type,data) VALUES (%s,%s,%s)',(row['id'],kind,data))
+    return {**row,'media_type':kind,'byte_size':len(data)}
+
+
+@app.api_route('/api/media/{post_id}',methods=['GET','HEAD'])
+def get_media(post_id:int,request:Request,session=Depends(current_session)):
+    with db() as conn:
+        visible_post(conn,post_id,session[0]['id'])
+        meta=conn.execute('SELECT media_type,byte_size FROM post_media WHERE post_id=%s',(post_id,)).fetchone()
+        if not meta: raise HTTPException(404,'Media not found')
+        size=meta['byte_size']; kind=meta['media_type']
+        headers={'Accept-Ranges':'bytes','Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff',
+                 'Content-Disposition':f'inline; filename="mithly-media.{EXTENSIONS[kind]}"'}
+        try:
+            requested=byte_range(request.headers.get('range'),size)
+        except ValueError:
+            return Response(status_code=416,headers={**headers,'Content-Range':f'bytes */{size}'})
+        start,end=requested or (0,size-1)
+        headers['Content-Length']=str(end-start+1)
+        if requested: headers['Content-Range']=f'bytes {start}-{end}/{size}'
+        data=b'' if request.method=='HEAD' else conn.execute('SELECT substring(data FROM %s FOR %s) AS chunk FROM post_media WHERE post_id=%s',(start+1,end-start+1,post_id)).fetchone()['chunk']
+        return Response(content=data,media_type=kind,status_code=206 if requested else 200,headers=headers)
+
+# v0.5.0: member-only directory and relationship operations.
+PEOPLE_SELECT = '''SELECT u.id,u.username,u.display_name,u.bio,
+ (f.follower_id IS NOT NULL) AS following,
+ (r.follower_id IS NOT NULL) AS follows_you,
+ CASE WHEN fr.status='accepted' THEN 'friends'
+      WHEN fr.requester_id=%(uid)s THEN 'outgoing'
+      WHEN fr.status='pending' THEN 'incoming' ELSE 'none' END AS friendship
+ FROM users u
+ LEFT JOIN follows f ON f.follower_id=%(uid)s AND f.followed_id=u.id
+ LEFT JOIN follows r ON r.follower_id=u.id AND r.followed_id=%(uid)s
+ LEFT JOIN friendships fr ON fr.low_id=least(u.id,%(uid)s) AND fr.high_id=greatest(u.id,%(uid)s)
+ WHERE u.id<>%(uid)s'''
+PEOPLE_FILTERS = {'search': " AND (strpos(lower(u.username),lower(%(q)s))>0 OR strpos(lower(u.display_name),lower(%(q)s))>0)",
+ 'friends': " AND fr.status='accepted'", 'incoming': " AND fr.status='pending' AND fr.requester_id<>%(uid)s",
+ 'outgoing': " AND fr.status='pending' AND fr.requester_id=%(uid)s", 'followers': ' AND r.follower_id IS NOT NULL',
+ 'following': ' AND f.follower_id IS NOT NULL'}
+
+
+def people_limit(uid):
+    script = 'local n=redis.call("INCR",KEYS[1]); if n==1 then redis.call("EXPIRE",KEYS[1],60) end; return n'
+    try:
+        n=cache.eval(script,1,f'people:read:{uid}')
+    except redis.RedisError:
+        raise HTTPException(503,'Service temporarily unavailable')
+    if n>120: raise HTTPException(429,'Too many requests')
+
+
+@app.get('/api/people')
+def people(view: Literal['search','friends','incoming','outgoing','followers','following']='search',
+           q: str=Query('',max_length=80), before: int | None=Query(None,gt=0,le=9223372036854775807),
+           limit: int=Query(20,ge=1,le=50), session=Depends(current_session)):
+    uid=session[0]['id']; people_limit(uid); q=q.strip()
+    if '\x00' in q: raise HTTPException(422,'Invalid search')
+    if view=='search' and len(q)<2: return {'items':[],'next_cursor':None}
+    with db() as conn:
+        rows=conn.execute(PEOPLE_SELECT+PEOPLE_FILTERS[view]+ ' AND u.id<%(before)s ORDER BY u.id DESC LIMIT %(limit)s',
+            {'uid':uid,'q':q,'before':before or 9223372036854775807,'limit':limit+1}).fetchall()
+    items=rows[:limit]
+    return {'items':items,'next_cursor':items[-1]['id'] if len(rows)>limit else None}
+
+
+def target_member(conn,uid,target):
+    if target==uid: raise HTTPException(422,'Cannot connect to yourself')
+    if not 0<target<=9223372036854775807: raise HTTPException(404,'Member not found')
+    if not conn.execute('SELECT id FROM users WHERE id=%s FOR KEY SHARE',(target,)).fetchone():
+        raise HTTPException(404,'Member not found')
+
+
+@app.get('/api/people/{target}')
+def member(target:int,session=Depends(current_session)):
+    uid=session[0]['id']; people_limit(uid)
+    with db() as conn:
+        target_member(conn,uid,target)
+        return conn.execute(PEOPLE_SELECT+' AND u.id=%(target)s',{'uid':uid,'target':target}).fetchone()
+
+
+@app.put('/api/people/{target}/follow')
+def follow(target:int,session=Depends(current_session)):
+    uid=session[0]['id']; limit_write(uid)
+    with db() as conn:
+        target_member(conn,uid,target)
+        conn.execute('INSERT INTO follows(follower_id,followed_id) VALUES (%s,%s) ON CONFLICT DO NOTHING',(uid,target))
+    return {'following':True}
+
+
+@app.delete('/api/people/{target}/follow',status_code=204)
+def unfollow(target:int,session=Depends(current_session)):
+    uid=session[0]['id']; limit_write(uid)
+    with db() as conn:
+        target_member(conn,uid,target)
+        conn.execute('DELETE FROM follows WHERE follower_id=%s AND followed_id=%s',(uid,target))
+    return Response(status_code=204)
+
+
+class FriendAction(BaseModel):
+    action: Literal['request','accept','decline','cancel','unfriend']
+
+
+@app.post('/api/people/{target}/friend')
+def friend_action(target:int,data:FriendAction,session=Depends(current_session)):
+    uid=session[0]['id']; limit_write(uid)
+    with db() as conn:
+        target_member(conn,uid,target)
+        lo,hi=sorted((uid,target)); pair=(lo,hi)
+        # Unique pair prevents duplicate and crossing requests. Conditional writes enforce actor and state.
+        if data.action=='request':
+            row=conn.execute('INSERT INTO friendships(low_id,high_id,requester_id) VALUES (%s,%s,%s) ON CONFLICT DO NOTHING RETURNING status',(*pair,uid)).fetchone()
+            if not row: raise HTTPException(409,'Relationship already exists; refresh list')
+            result='outgoing'
+        elif data.action=='accept':
+            row=conn.execute("UPDATE friendships SET status='accepted',updated_at=now() WHERE low_id=%s AND high_id=%s AND status='pending' AND requester_id=%s RETURNING status",(*pair,target)).fetchone()
+            result='friends'
+        elif data.action=='decline':
+            row=conn.execute("DELETE FROM friendships WHERE low_id=%s AND high_id=%s AND status='pending' AND requester_id=%s RETURNING status",(*pair,target)).fetchone()
+            result='none'
+        elif data.action=='cancel':
+            row=conn.execute("DELETE FROM friendships WHERE low_id=%s AND high_id=%s AND status='pending' AND requester_id=%s RETURNING status",(*pair,uid)).fetchone()
+            result='none'
+        else:
+            row=conn.execute("DELETE FROM friendships WHERE low_id=%s AND high_id=%s AND status='accepted' RETURNING status",pair).fetchone()
+            result='none'
+        if not row: raise HTTPException(409,'Action not allowed for current relationship')
+    return {'friendship':result}
