@@ -1,0 +1,48 @@
+services:
+  api:
+    build: ./backend
+    image: mithly-api:dev
+    container_name: mithly-api
+    restart: unless-stopped
+    env_file: .env.backend
+    networks: [default, backend_private]
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+  db:
+    image: postgres:16
+    container_name: mithly-db
+    restart: unless-stopped
+    env_file: .env.backend
+    volumes:
+      - mithly_pgdata:/var/lib/postgresql/data
+    networks: [backend_private]
+    healthcheck:
+      test: [CMD-SHELL, 'pg_isready -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"']
+      interval: 5s
+      timeout: 5s
+      retries: 15
+  redis:
+    image: redis:alpine3.22
+    container_name: mithly-redis
+    restart: unless-stopped
+    command: [redis-server, --save, '', --appendonly, 'no', --maxmemory, 64mb, --maxmemory-policy, noeviction]
+    networks: [backend_private]
+    healthcheck:
+      test: [CMD, redis-cli, ping]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+networks:
+  backend_private:
+    internal: true
+volumes:
+  mithly_pgdata:
