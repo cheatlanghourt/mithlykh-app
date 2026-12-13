@@ -1,0 +1,17 @@
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.log
+*.db
+*.sqlite3
+*.bak
+__pycache__/
+node_modules/
+.venv/
+.wrangler/
+.cloudflared/
+secrets/
+backups/
+uploads/
