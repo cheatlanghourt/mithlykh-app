@@ -20,3 +20,6 @@ uploads/
 
 .env.backend
 !.env.backend.example
+
+*.swp
+*.swo

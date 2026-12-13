@@ -12,3 +12,28 @@ CREATE TABLE IF NOT EXISTS sessions (
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS sessions_expiry_idx ON sessions(expires_at);
+
+ALTER TABLE users ADD COLUMN IF NOT EXISTS bio VARCHAR(200) NOT NULL DEFAULT '';
+CREATE TABLE IF NOT EXISTS posts (
+ id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+ user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+ content VARCHAR(3000) NOT NULL CHECK (length(btrim(content)) > 0),
+ visibility VARCHAR(10) NOT NULL DEFAULT 'public' CHECK (visibility IN ('public','private')),
+ created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+ updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS posts_author_idx ON posts(user_id,id DESC);
+CREATE TABLE IF NOT EXISTS comments (
+ id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+ post_id BIGINT NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
+ user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+ content VARCHAR(500) NOT NULL CHECK (length(btrim(content)) > 0),
+ created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS comments_post_idx ON comments(post_id,id DESC);
+CREATE TABLE IF NOT EXISTS reactions (
+ post_id BIGINT NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
+ user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+ emoji VARCHAR(40) NOT NULL,
+ PRIMARY KEY(post_id,user_id)
+);
