@@ -15,3 +15,5 @@ node_modules/
 secrets/
 backups/
 uploads/
+
+.env.tunnel
